@@ -5,7 +5,9 @@
 # Remove caches, arquivos temporarios, rastros de apps e libera espaco em disco
 # =============================================================================
 
-set -e
+# Sem 'set -e': o script e feito de dezenas de limpezas independentes e uma
+# falha isolada (arquivo em uso, SIP) nao deve abortar o resto.
+set -uo pipefail
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -21,21 +23,34 @@ echo "=========================================="
 echo " LIMPEZA DE DISCO - macOS"
 echo "=========================================="
 echo ""
-BEFORE=$(df -h / | awk 'NR==2 {print $4}')
+# Aviso antecipado: sem FDA boa parte da limpeza falha em silencio.
+if ! ls ~/.Trash >/dev/null 2>&1 || ! ls ~/Downloads >/dev/null 2>&1; then
+    error "SEM ACESSO TOTAL AO DISCO - a limpeza sera PARCIAL."
+    warn "~/.Trash e ~/Downloads ficam invisiveis e as remocoes falham calado."
+    warn "Conceda em: Ajustes > Privacidade e Seguranca > Acesso Total ao Disco"
+    warn "Adicione seu terminal, reinicie-o e rode de novo."
+    echo ""
+fi
+
+# Espaco livre do volume de dados (nao do volume de sistema, que e read-only)
+BEFORE=$(df -h /System/Volumes/Data | awk 'NR==2 {print $4}')
 log "Espaco disponivel ANTES: $BEFORE"
 echo ""
 
 # Pedir senha sudo uma vez
 sudo -v
 
-# Manter sudo ativo durante o script
-while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
+# Manter sudo ativo durante o script (encerra junto com ele)
+while true; do sudo -n true; sleep 60; kill -0 "$$" 2>/dev/null || exit; done 2>/dev/null &
+SUDO_KEEPALIVE_PID=$!
+trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null' EXIT
 
 # --- CACHES DO SISTEMA ---
 log "Limpando caches do sistema..."
 sudo rm -rf /Library/Caches/* 2>/dev/null || true
-sudo rm -rf /System/Library/Caches/* 2>/dev/null || true
-sudo rm -rf ~/Library/Caches/* 2>/dev/null || true
+# /System/Library/Caches fica no volume de sistema selado (SIP): o rm sempre
+# falha e nao libera nada. Removido.
+rm -rf ~/Library/Caches/* 2>/dev/null || true
 
 # --- LOGS DO SISTEMA ---
 log "Limpando logs do sistema..."
@@ -93,6 +108,60 @@ rm -rf ~/.gradle/caches/* 2>/dev/null || true
 # Maven
 rm -rf ~/.m2/repository/* 2>/dev/null || true
 
+# Simuladores iOS obsoletos - runtimes de versoes do Xcode que nem existem
+# mais na maquina. Costuma ser o maior item de "System Data" em Mac de dev.
+if [ -d /Library/Developer/CoreSimulator ]; then
+    SIM_SIZE=$(du -sh /Library/Developer/CoreSimulator/Caches 2>/dev/null | cut -f1)
+    log "Limpando caches do CoreSimulator ($SIM_SIZE)..."
+    # O grosso fica em /Library (nao no home) e sao imagens de runtime baixadas:
+    # o Xcode rebaixa se precisar. Costuma ser o maior item de "System Data".
+    sudo rm -rf /Library/Developer/CoreSimulator/Caches/* 2>/dev/null || true
+    rm -rf ~/Library/Developer/CoreSimulator/Caches/* 2>/dev/null || true
+    # Simuladores de runtimes que nao existem mais
+    command -v xcrun &>/dev/null && xcrun simctl delete unavailable 2>/dev/null || true
+fi
+
+# Runtimes de Simulador iOS baixados via MobileAsset. Ficam em
+# /System/Volumes/Data/System/Library/AssetsV2 - um caminho invisivel pelo
+# /System normal, porque o firmlink desvia para o volume selado. Cada runtime
+# passa de 7GB. Sem Xcode instalado nao ha como sequer usa-los.
+SIM_ASSETS="/System/Volumes/Data/System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime"
+if [ -d "$SIM_ASSETS" ]; then
+    SA_SIZE=$(sudo du -sh "$SIM_ASSETS" 2>/dev/null | cut -f1)
+    if command -v xcrun &>/dev/null && xcrun simctl help &>/dev/null; then
+        # Xcode presente: usar o caminho suportado, que atualiza o banco do
+        # mobileassetd em vez de deixar registro orfao.
+        log "Removendo runtimes de simulador nao utilizados ($SA_SIZE)..."
+        xcrun simctl runtime delete unusable 2>/dev/null || true
+    else
+        warn "Runtimes de Simulador iOS: $SA_SIZE, mas o Xcode NAO esta instalado."
+        warn "Sem Xcode eles sao inutilizaveis (o 'simctl' nem existe)."
+        read -r -p "Remover? Reinstalar o Xcode baixa de novo (s/N): " C </dev/tty
+        [[ "$C" =~ ^[sS]$ ]] && { sudo rm -rf "$SIM_ASSETS"/*.asset && log "Removido: $SA_SIZE"; }
+    fi
+fi
+
+# Android: system images de AVDs deletados + caches do SDK
+if [ -d ~/.android ]; then
+    rm -rf ~/.android/cache/* 2>/dev/null || true
+    rm -rf ~/.android/build-cache/* 2>/dev/null || true
+fi
+
+# Editores Electron (VS Code, Antigravity IDE, Cursor): WebStorage e CachedData
+# incham por conta de service workers e crescem indefinidamente.
+log "Limpando caches de editores Electron..."
+for editor in "Code" "Antigravity IDE" "Cursor" "Windsurf"; do
+    base="$HOME/Library/Application Support/$editor"
+    [ -d "$base" ] || continue
+    rm -rf "$base/Cache"/* 2>/dev/null || true
+    rm -rf "$base/CachedData"/* 2>/dev/null || true
+    rm -rf "$base/Code Cache"/* 2>/dev/null || true
+    rm -rf "$base/GPUCache"/* 2>/dev/null || true
+    rm -rf "$base/logs"/* 2>/dev/null || true
+    # WebStorage guarda estado de extensoes/paineis - regenera, mas incha muito
+    rm -rf "$base/WebStorage"/* 2>/dev/null || true
+done
+
 # --- NPM / NODE ---
 log "Limpando cache do npm..."
 npm cache clean --force 2>/dev/null || true
@@ -139,8 +208,8 @@ if command -v docker &>/dev/null; then
 fi
 
 # --- SPOTLIGHT ---
-log "Reconstruindo indice do Spotlight (libera espaco temporario)..."
-sudo mdutil -E / 2>/dev/null || true
+# 'mdutil -E' NAO libera espaco: apaga o indice e reindexa tudo em seguida,
+# consumindo CPU e ocupando o mesmo espaco (as vezes mais) no fim. Removido.
 
 # --- TIME MACHINE SNAPSHOTS LOCAIS ---
 log "Removendo snapshots locais do Time Machine..."
@@ -155,14 +224,39 @@ else
     log "Nenhum snapshot local encontrado."
 fi
 
+# --- RESTOS DE INSTALACAO DO macOS ---
+# Um upgrade interrompido deixa o payload do instalador no volume de dados e
+# ninguem nunca limpa - conta como "System Data" e fica la por meses.
+for leftover in "/System/Volumes/Data/macOS Install Data" \
+                "/System/Volumes/Data/Previous Content" \
+                "/System/Volumes/Data/.PreviousSystemInformation" \
+                "/macOS Install Data"; do
+    [ -e "$leftover" ] || continue
+    LEFT_SIZE=$(sudo du -sh "$leftover" 2>/dev/null | cut -f1)
+    warn "Resto de instalacao do macOS: $leftover ($LEFT_SIZE)"
+    read -r -p "Remover? So faca isso se o Mac esta bootando normal (s/N): " C </dev/tty
+    [[ "$C" =~ ^[sS]$ ]] && sudo rm -rf "$leftover" 2>/dev/null && log "Removido."
+done
+
 # --- MAIL DOWNLOADS ---
 log "Limpando downloads do Mail..."
 rm -rf ~/Library/Containers/com.apple.mail/Data/Library/Mail\ Downloads/* 2>/dev/null || true
 
 # --- LIXEIRA ---
-log "Esvaziando Lixeira..."
-rm -rf ~/.Trash/* 2>/dev/null || true
-sudo rm -rf /Volumes/*/.Trashes/* 2>/dev/null || true
+# Ponto critico: sem Acesso Total ao Disco o macOS (TCC) nega o acesso a
+# ~/.Trash e o 'rm ... 2>/dev/null || true' engolia o erro - a Lixeira nunca
+# era esvaziada e o espaco nunca voltava. Agora isso e verificado e reportado.
+if ls ~/.Trash >/dev/null 2>&1; then
+    TRASH_SIZE=$(du -sh ~/.Trash 2>/dev/null | cut -f1)
+    log "Esvaziando Lixeira ($TRASH_SIZE)..."
+    rm -rf ~/.Trash/* ~/.Trash/.[!.]* 2>/dev/null || true
+    sudo rm -rf /Volumes/*/.Trashes/* 2>/dev/null || true
+else
+    error "Nao foi possivel acessar ~/.Trash - Acesso Total ao Disco ausente."
+    warn "A Lixeira NAO foi esvaziada. O espaco dela continua ocupado."
+    warn "Esvazie manualmente pelo Finder, ou conceda Acesso Total ao Disco em:"
+    warn "  Ajustes > Privacidade e Seguranca > Acesso Total ao Disco"
+fi
 
 # --- iOS BACKUPS ANTIGOS ---
 log "Verificando backups antigos do iOS..."
@@ -179,32 +273,21 @@ if [ -d ~/Library/Application\ Support/MobileSync/Backup ]; then
 fi
 
 # --- RASTROS DE APPS DESINSTALADOS ---
-log "Procurando rastros de apps desinstalados..."
-# Listar apps com suporte mas sem .app correspondente
-APPS_DIR="/Applications"
-SUPPORT_DIR="$HOME/Library/Application Support"
-
-if [ -d "$SUPPORT_DIR" ]; then
-    for dir in "$SUPPORT_DIR"/*/; do
-        dirname=$(basename "$dir")
-        # Pular diretorios do sistema
-        case "$dirname" in
-            Apple|com.apple.*|AddressBook|CallHistoryDB|CloudDocs|CrashReporter|Knowledge|MobileSync|Google|Microsoft*) continue ;;
-        esac
-        # Verificar se existe app correspondente
-        if ! ls "$APPS_DIR"/*"$dirname"* &>/dev/null && ! ls "$APPS_DIR"/"$dirname".app &>/dev/null; then
-            SIZE=$(du -sh "$dir" 2>/dev/null | cut -f1)
-            if [[ "$SIZE" == *G* ]] || [[ "$SIZE" == *[5-9][0-9][0-9]M* ]]; then
-                warn "Possivel rastro: $dirname ($SIZE)"
-            fi
-        fi
-    done
+# Delegado para orphans.sh: varre 12 diretorios de rastro, cruza com bundle IDs
+# dos apps instalados e move o que sobrou para a Lixeira (reversivel).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -x "$SCRIPT_DIR/orphans.sh" ]; then
+    echo ""
+    log "Procurando residuos de apps desinstalados..."
+    "$SCRIPT_DIR/orphans.sh" --interactive </dev/tty || true
+else
+    warn "orphans.sh nao encontrado - pulando limpeza de residuos."
 fi
 
 # --- SWAP E SLEEP IMAGE ---
-log "Limpando sleep image e swap files..."
-sudo rm -f /private/var/vm/sleepimage 2>/dev/null || true
-sudo rm -rf /private/var/vm/swapfile* 2>/dev/null || true
+# Apagar swapfile com o sistema rodando remove memoria em uso ativo: o kernel
+# recria na hora e pode travar processos. O macOS ja gerencia isso sozinho.
+# Se precisar mesmo, o caminho e reiniciar - nao apagar a quente. Removido.
 
 # --- PURGE MEMORIA ---
 log "Purgando memoria inativa..."
@@ -213,7 +296,7 @@ sudo purge 2>/dev/null || true
 # --- RESULTADO FINAL ---
 echo ""
 echo "=========================================="
-AFTER=$(df -h / | awk 'NR==2 {print $4}')
+AFTER=$(df -h /System/Volumes/Data | awk 'NR==2 {print $4}')
 log "Espaco disponivel DEPOIS: $AFTER"
 log "Espaco ANTES: $BEFORE"
 echo "=========================================="
