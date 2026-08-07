@@ -185,9 +185,18 @@ pnpm store prune 2>/dev/null || true
 # lento uma vez; o custo de nao apagar e dezenas de GB invisiveis.
 log "Procurando caches de build em projetos..."
 
+# Criterio de entrada nesta lista: alguma FERRAMENTA recria o item sozinha.
+#
+# Nao usamos "esta no .gitignore" como regra, por mais tentador que seja: o
+# .gitignore tambem lista .env, *.key, credentials.json e secrets/ - arquivos
+# que existem em UM lugar so no mundo justamente por nao serem versionados.
+# "O git ignora" significa "nao tem backup", nao "da pra recriar".
 BUILD_CACHES=(".turbo" ".next" ".nuxt" ".svelte-kit" ".angular" ".vite"
               ".parcel-cache" ".cache" "dist" "build" "target" "coverage"
-              ".pytest_cache" "__pycache__" ".gradle")
+              ".pytest_cache" "__pycache__" ".gradle" ".mypy_cache"
+              ".ruff_cache" ".eslintcache" ".rollup.cache" ".tsbuildinfo"
+              "out" ".output" ".astro" ".docusaurus" ".expo" "DerivedData"
+              ".terraform" "Pods" ".dart_tool" ".swiftpm" "vendor/bundle")
 
 BC_LIST=$(mktemp)
 BC_TOTAL=0
@@ -226,6 +235,72 @@ else
     log "Nenhum cache de build relevante encontrado."
 fi
 rm -f "$BC_LIST"
+
+# --- EXTRA: PASTAS IGNORADAS PELO GIT (opcional, com trava) ---
+# Pega o que a lista fixa acima nao previu: build de ferramenta obscura, saida
+# customizada ("dist-prod", "_site"), artefato de projeto legado.
+#
+# A trava existe porque "o git ignora" NAO quer dizer "da pra recriar". O
+# .gitignore e onde moram .env, chaves e credenciais - e como nunca foram
+# commitados, apagar e perda definitiva. Por isso so entram aqui pastas cujo
+# nome bate com padrao de artefato de build; qualquer coisa com cara de
+# segredo ou dado e descartada, mesmo estando ignorada.
+if command -v git &>/dev/null; then
+    echo ""
+    read -r -p "Procurar tambem pastas ignoradas pelo git? (s/N): " C </dev/tty
+    if [[ "$C" =~ ^[sS]$ ]]; then
+        log "Varrendo repositorios..."
+        GI_LIST=$(mktemp)
+        for root in ~/Projects ~/Developer ~/dev ~/code; do
+            [ -d "$root" ] || continue
+            while IFS= read -r gitdir; do
+                repo=$(dirname "$gitdir")
+                # -d: so diretorios ignorados, sem listar arquivo por arquivo
+                while IFS= read -r rel; do
+                    [ -n "$rel" ] || continue
+                    p="$repo/${rel%/}"
+                    [ -d "$p" ] || continue
+                    b=$(basename "$p")
+                    # NUNCA: segredo, dado, ou dependencia baixada
+                    case "$b" in
+                        .env*|*secret*|*credential*|*.key|*key*|*cert*|*.pem|\
+                        certs|private|backup*|*backup|data|db|database|\
+                        uploads|storage|media|.ssh|.gnupg|.aws|.config)
+                            continue ;;
+                    esac
+                    # SO se parecer artefato de build regeneravel
+                    case "$b" in
+                        dist*|build*|out|.out*|target|coverage|.cache|*cache*|\
+                        .next|.nuxt|.turbo|.vite|.parcel*|.svelte-kit|.angular|\
+                        __pycache__|*.egg-info|.tox|_site|public/build|tmp|temp) ;;
+                        *) continue ;;
+                    esac
+                    kb=$(du -sk "$p" 2>/dev/null | cut -f1)
+                    [ -n "$kb" ] && [ "$kb" -gt 102400 ] || continue   # >100MB
+                    printf '%s\t%s\n' "$kb" "$p" >> "$GI_LIST"
+                done < <(git -C "$repo" ls-files --ignored --exclude-standard --others --directory 2>/dev/null)
+            done < <(find "$root" -maxdepth 3 -name .git -type d -prune 2>/dev/null)
+        done
+
+        if [ -s "$GI_LIST" ]; then
+            sort -rn "$GI_LIST" -o "$GI_LIST"
+            echo ""
+            awk -F'\t' '{ if ($1>=1048576) printf "  %.1fGB\t%s\n", $1/1048576, $2;
+                          else printf "  %dMB\t%s\n", $1/1024, $2 }' "$GI_LIST"
+            echo ""
+            warn "Total: $(awk -F'\t' -v x=1 '{s+=$1} END {printf "%.1f GB", s/1048576}' "$GI_LIST")"
+            warn "Revise a lista: sao pastas ignoradas pelo git com nome de artefato."
+            read -r -p "Remover? (s/N): " C2 </dev/tty
+            [[ "$C2" =~ ^[sS]$ ]] && {
+                cut -f2 "$GI_LIST" | while IFS= read -r p; do rm -rf "$p" 2>/dev/null; done
+                log "Removidos!"
+            }
+        else
+            log "Nada relevante alem do que ja foi limpo."
+        fi
+        rm -f "$GI_LIST"
+    fi
+fi
 
 # Procurar e remover node_modules em projetos nao acessados ha mais de 30 dias
 log "Procurando node_modules nao utilizados (>30 dias sem acesso)..."
