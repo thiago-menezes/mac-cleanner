@@ -172,6 +172,61 @@ yarn cache clean 2>/dev/null || true
 log "Limpando cache do pnpm..."
 pnpm store prune 2>/dev/null || true
 
+# --- CACHES DE BUILD EM PROJETOS ---
+# O maior ponto cego de qualquer limpador de disco. Ficam em pasta OCULTA
+# dentro do projeto, entao:
+#   - o Ajustes > Armazenamento conta como "Documents" (parece arquivo seu)
+#   - a varredura de orfaos nao olha ~/Projects
+#   - nenhuma delas e versionada (estao todas no .gitignore)
+# Caso real: 37GB de .turbo num monorepo + 8.8GB de .next. Mais que TODOS os
+# apps somados - enquanto o usuario desinstalava Premiere pra ganhar espaco.
+#
+# Tudo aqui e regenerado no proximo build. O custo de apagar e um build mais
+# lento uma vez; o custo de nao apagar e dezenas de GB invisiveis.
+log "Procurando caches de build em projetos..."
+
+BUILD_CACHES=(".turbo" ".next" ".nuxt" ".svelte-kit" ".angular" ".vite"
+              ".parcel-cache" ".cache" "dist" "build" "target" "coverage"
+              ".pytest_cache" "__pycache__" ".gradle")
+
+BC_LIST=$(mktemp)
+BC_TOTAL=0
+for root in ~/Projects ~/Documents ~/Desktop ~/Developer ~/dev ~/code; do
+    [ -d "$root" ] || continue
+    for name in "${BUILD_CACHES[@]}"; do
+        while IFS= read -r hit; do
+            [ -n "$hit" ] || continue
+            # nunca descer em node_modules: os caches de dentro somem junto com ele
+            case "$hit" in */node_modules/*) continue ;; esac
+            kb=$(du -sk "$hit" 2>/dev/null | cut -f1)
+            [ -n "$kb" ] && [ "$kb" -gt 51200 ] || continue   # >50MB
+            printf '%s\t%s\n' "$kb" "$hit" >> "$BC_LIST"
+        done < <(find "$root" -maxdepth 5 -name "$name" -type d -prune 2>/dev/null)
+    done
+done
+
+if [ -s "$BC_LIST" ]; then
+    sort -rn "$BC_LIST" -o "$BC_LIST"
+    BC_TOTAL=$(awk -F'\t' '{s+=$1} END {print s+0}' "$BC_LIST")
+    echo ""
+    awk -F'\t' '{ if ($1>=1048576) printf "  %.1fGB\t%s\n", $1/1048576, $2;
+                  else printf "  %dMB\t%s\n", $1/1024, $2 }' "$BC_LIST"
+    echo ""
+    warn "Total em caches de build: $(awk -v k="$BC_TOTAL" 'BEGIN{printf "%.1f GB", k/1048576}')"
+    warn "Tudo isso e regenerado no proximo build (nada versionado)."
+    read -r -p "Remover todos? (s/N): " C </dev/tty
+    if [[ "$C" =~ ^[sS]$ ]]; then
+        # rm direto: mandar dezenas de GB pra Lixeira so adia o ganho de espaco
+        cut -f2 "$BC_LIST" | while IFS= read -r p; do rm -rf "$p" 2>/dev/null; done
+        log "Caches de build removidos!"
+    else
+        warn "Caches mantidos."
+    fi
+else
+    log "Nenhum cache de build relevante encontrado."
+fi
+rm -f "$BC_LIST"
+
 # Procurar e remover node_modules em projetos nao acessados ha mais de 30 dias
 log "Procurando node_modules nao utilizados (>30 dias sem acesso)..."
 echo ""
