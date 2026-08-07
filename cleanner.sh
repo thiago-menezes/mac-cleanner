@@ -272,7 +272,45 @@ if [ -d ~/Library/Application\ Support/MobileSync/Backup ]; then
     fi
 fi
 
-# --- RASTROS DE APPS DESINSTALADOS ---
+# --- PESOS-PESADOS RECONSTRUIVEIS ---
+# Subpastas grandes DENTRO de apps instalados. A varredura de orfaos nunca as
+# alcanca (o app existe, entao a pasta inteira e "legitima"), mas o conteudo e
+# cache reconstruivel que cresce sem teto. Caso real: 4GB de modelo de IA do
+# Chrome + 5.1GB de VM do Claude escondidos assim.
+#
+# Regra para entrar nesta lista: o app RECRIA o item sozinho quando precisar.
+# Nada aqui pode ser dado de usuario.
+log "Verificando caches pesados de apps instalados..."
+
+HEAVY=(
+    "$HOME/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel|Modelo de IA local do Chrome (rebaixado sob demanda)"
+    "$HOME/Library/Application Support/Google/Chrome/OptGuideOnDeviceClassifierModel|Classificador de IA do Chrome"
+    "$HOME/Library/Application Support/Google/Chrome/optimization_guide_model_store|Modelos auxiliares do Chrome"
+    "$HOME/Library/Application Support/Claude/vm_bundles|Imagem de VM do Claude (recriada sob demanda)"
+    "$HOME/Library/Application Support/Adobe/Common/Media Cache Files|Cache de midia do Premiere/After Effects"
+    "$HOME/Library/Application Support/Adobe/Common/Peak Files|Formas de onda de audio (regeneradas)"
+    "$HOME/Library/Application Support/Adobe/Common/Analyzer Cache Files|Cache do analisador Adobe"
+)
+
+for item in "${HEAVY[@]}"; do
+    hp="${item%%|*}"; hdesc="${item##*|}"
+    [ -e "$hp" ] || continue
+    hsize=$(du -sh "$hp" 2>/dev/null | cut -f1)
+    hkb=$(du -sk "$hp" 2>/dev/null | cut -f1)
+    # ignora se for irrelevante (<200MB)
+    [ -n "$hkb" ] && [ "$hkb" -lt 204800 ] && continue
+    warn "$hdesc: $hsize"
+    read -r -p "  Remover? Recriado automaticamente pelo app (s/N): " C </dev/tty
+    if [[ "$C" =~ ^[sS]$ ]]; then
+        if command -v trash &>/dev/null; then
+            trash "$hp" 2>/dev/null && log "  Movido para a Lixeira: $hsize"
+        else
+            rm -rf "$hp" 2>/dev/null && log "  Removido: $hsize"
+        fi
+    fi
+done
+
+# --- RESIDUOS DE APPS DESINSTALADOS ---
 # Delegado para orphans.sh: varre 12 diretorios de rastro, cruza com bundle IDs
 # dos apps instalados e move o que sobrou para a Lixeira (reversivel).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -283,6 +321,47 @@ if [ -x "$SCRIPT_DIR/orphans.sh" ]; then
 else
     warn "orphans.sh nao encontrado - pulando limpeza de residuos."
 fi
+
+# --- DADOS PESADOS DE APPS JA DESINSTALADOS ---
+# Caso classico: o app sai, mas o Group Container/dados ficam - as vezes com
+# GIGABYTES de midia do usuario. O orphans.sh sozinho pode nao pegar (o nome da
+# pasta nao bate com o nome do app, ou o LaunchServices ainda tem registro
+# fantasma), entao aqui a checagem e explicita: o .app existe ou nao?
+#
+# IMPORTANTE: parte disso e DADO DE USUARIO (fotos/videos recebidos), nao cache.
+# Por isso cada item avisa o que se perde antes de perguntar.
+log "Verificando dados de apps ja desinstalados..."
+
+# formato: <caminho dos dados>|<app que o criou>|<o que se perde>
+LEFTOVER=(
+    "$HOME/Library/Group Containers/group.net.whatsapp.WhatsApp.shared|/Applications/WhatsApp.app|MIDIA DAS CONVERSAS (fotos/videos). So reinstalar NAO restaura."
+    "$HOME/Library/Containers/net.whatsapp.WhatsApp|/Applications/WhatsApp.app|Dados do app WhatsApp."
+    "$HOME/Library/Application Support/Steam|/Applications/Steam.app|Jogos baixados (re-baixaveis pela conta Steam)."
+    "$HOME/Library/Application Support/CapCut|/Applications/CapCut.app|Projetos e cache do CapCut."
+    "$HOME/Library/Android|/Applications/Android Studio.app|SDK do Android (re-baixavel)."
+)
+
+for item in "${LEFTOVER[@]}"; do
+    lpath="${item%%|*}"; rest="${item#*|}"
+    lapp="${rest%%|*}"; lwarn="${rest##*|}"
+    [ -e "$lpath" ] || continue
+    # se o app AINDA esta instalado, nao e residuo - nao mexe
+    [ -e "$lapp" ] && continue
+    lsize=$(du -sh "$lpath" 2>/dev/null | cut -f1)
+    echo ""
+    warn "App desinstalado, dados permanecem: $(basename "$lapp" .app) ($lsize)"
+    warn "  Conteudo: $lwarn"
+    read -r -p "  Mover para a Lixeira? (s/N): " C </dev/tty
+    if [[ "$C" =~ ^[sS]$ ]]; then
+        if command -v trash &>/dev/null; then
+            trash "$lpath" 2>/dev/null && log "  Movido para a Lixeira: $lsize" \
+                || warn "  Falhou (pode exigir Acesso Total ao Disco)."
+        else
+            mv "$lpath" "$HOME/.Trash/" 2>/dev/null && log "  Movido: $lsize" \
+                || warn "  Falhou (pode exigir Acesso Total ao Disco)."
+        fi
+    fi
+done
 
 # --- SWAP E SLEEP IMAGE ---
 # Apagar swapfile com o sistema rodando remove memoria em uso ativo: o kernel

@@ -113,10 +113,27 @@ done < <(
     done
 )
 
-# Bundles registrados no LaunchServices (pega apps fora dos caminhos acima)
-if [ -x /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister ]; then
-    /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -dump 2>/dev/null \
-        | awk -F': *' '/^[[:space:]]*bundle id:/ {print tolower($2)}' >> "$INSTALLED_IDS"
+# Bundles registrados no LaunchServices (pega apps fora dos caminhos acima).
+#
+# CUIDADO: o lsregister guarda registro FANTASMA de app desinstalado - ele so
+# limpa o banco quando bem entende. Confiar nele cru faz o script concluir "o
+# app existe" e nunca sugerir o rastro (foi o que escondeu 21GB de WhatsApp
+# desinstalado). Por isso so aceitamos o bundle ID quando o .app apontado
+# ainda existe no disco de verdade.
+LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+if [ -x "$LSREG" ]; then
+    "$LSREG" -dump 2>/dev/null | awk '
+        /^[[:space:]]*path:/ {
+            p = $0; sub(/^[[:space:]]*path:[[:space:]]*/, "", p); path = p; next
+        }
+        /^[[:space:]]*bundle id:/ {
+            b = $0; sub(/^[[:space:]]*bundle id:[[:space:]]*/, "", b)
+            if (path != "") print tolower(b) "\t" path
+            path = ""
+        }' | while IFS=$'\t' read -r bid apath; do
+            # so conta se o bundle ainda esta no disco
+            [ -n "$bid" ] && [ -e "$apath" ] && printf '%s\n' "$bid"
+        done >> "$INSTALLED_IDS"
 fi
 
 # Casks do Homebrew que nao geram .app (CLI-only, drivers, etc.)
@@ -154,6 +171,11 @@ PROTECTED_NAMES=(
     "Claude" "claude" "claude-cli-nodejs" "Ollama"
     "Firefox" "Mozilla" "Google" "Chromium" "BraveSoftware" "Microsoft"
 )
+# Nota: proteger "Google"/"Claude" acima blinda a PASTA INTEIRA do app, inclusive
+# subpastas que sao puro cache reconstruivel (ex.: 4GB de modelo de IA local do
+# Chrome). A varredura de orfaos nao alcanca esses casos - por isso existe a
+# secao "PESOS-PESADOS RECONSTRUIVEIS" no cleanner.sh, que trata cada subpasta
+# nominalmente em vez de confiar na heuristica de orfao.
 
 is_protected() {
     local n="$1" p
