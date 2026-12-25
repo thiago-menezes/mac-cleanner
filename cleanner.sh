@@ -207,10 +207,16 @@ for root in ~/Projects ~/Documents ~/Desktop ~/Developer ~/dev ~/code; do
             [ -n "$hit" ] || continue
             # nunca descer em node_modules: os caches de dentro somem junto com ele
             case "$hit" in */node_modules/*) continue ;; esac
+            # Nome generico pode ser pasta sua (ex.: "out" com videos exportados):
+            # so aceita se estiver num repositorio e ignorado pelo git.
+            case "$name" in
+                dist|build|out|target|coverage|.cache|.output|Pods)
+                    git -C "$(dirname "$hit")" check-ignore -q "$hit" 2>/dev/null || continue ;;
+            esac
             kb=$(du -sk "$hit" 2>/dev/null | cut -f1)
             [ -n "$kb" ] && [ "$kb" -gt 51200 ] || continue   # >50MB
             printf '%s\t%s\n' "$kb" "$hit" >> "$BC_LIST"
-        done < <(find "$root" -maxdepth 5 -name "$name" -type d -prune 2>/dev/null)
+        done < <(find "$root" -maxdepth 7 \( -name node_modules -o -name .git \) -prune -o -type d -name "$name" -prune -print 2>/dev/null)
     done
 done
 
@@ -302,17 +308,33 @@ if command -v git &>/dev/null; then
     fi
 fi
 
-# Procurar e remover node_modules em projetos nao acessados ha mais de 30 dias
-log "Procurando node_modules nao utilizados (>30 dias sem acesso)..."
-echo ""
-FOUND_NM=$(find ~/Projects ~/Documents ~/Desktop -maxdepth 4 -name "node_modules" -type d -atime +30 2>/dev/null || true)
-if [ -n "$FOUND_NM" ]; then
-    NM_SIZE=$(echo "$FOUND_NM" | xargs du -sh 2>/dev/null | sort -rh)
-    echo "$NM_SIZE"
-    echo ""
-    read -p "Deseja remover TODOS os node_modules listados acima? (s/N): " CONFIRM_NM
-    if [[ "$CONFIRM_NM" =~ ^[sS]$ ]]; then
-        echo "$FOUND_NM" | xargs rm -rf
+# node_modules de projetos parados ha mais de 30 dias.
+# A idade vem dos arquivos do PROJETO (atime de pasta nao e confiavel no APFS).
+# Lista lida linha a linha: 'xargs rm -rf' quebrava caminho com espaco e podia
+# apagar outra pasta.
+log "Procurando node_modules de projetos parados (>30 dias sem alteracao)..."
+NM_LIST=$(mktemp)
+for root in ~/Projects ~/Documents ~/Desktop ~/Developer ~/dev ~/code; do
+    [ -d "$root" ] || continue
+    while IFS= read -r nm; do
+        proj=$(dirname "$nm")
+        [ -f "$proj/package.json" ] || continue
+        # em monorepo, a atividade vale para o repositorio inteiro
+        top=$(git -C "$proj" rev-parse --show-toplevel 2>/dev/null) || top="$proj"
+        case "$top" in "$root"/*) ;; *) top="$proj" ;; esac
+        recent=$(find "$top" \( -name node_modules -o -name .git -o -name .next -o -name .turbo \) -prune \
+                 -o -type f ! -name .DS_Store -mtime -30 -print 2>/dev/null | head -n 1)
+        [ -n "$recent" ] && continue
+        kb=$(du -sk "$nm" 2>/dev/null | cut -f1)
+        [ -n "$kb" ] && printf '%s\t%s\n' "$kb" "$nm" >> "$NM_LIST"
+    done < <(find "$root" -maxdepth 7 -name node_modules -type d -prune 2>/dev/null)
+done
+if [ -s "$NM_LIST" ]; then
+    sort -rn "$NM_LIST" -o "$NM_LIST"
+    awk -F'\t' '{ printf "  %dMB\t%s\n", $1/1024, $2; s+=$1 } END { printf "  Total: %.1f GB\n", s/1048576 }' "$NM_LIST"
+    read -r -p "Remover TODOS os node_modules listados? (s/N): " C </dev/tty
+    if [[ "$C" =~ ^[sS]$ ]]; then
+        cut -f2- "$NM_LIST" | while IFS= read -r p; do [ -n "$p" ] && rm -rf "$p"; done
         log "node_modules removidos!"
     else
         warn "node_modules mantidos."
@@ -320,6 +342,7 @@ if [ -n "$FOUND_NM" ]; then
 else
     log "Nenhum node_modules antigo encontrado."
 fi
+rm -f "$NM_LIST"
 
 # --- HOMEBREW ---
 log "Limpando cache do Homebrew..."
@@ -341,19 +364,6 @@ fi
 # 'mdutil -E' NAO libera espaco: apaga o indice e reindexa tudo em seguida,
 # consumindo CPU e ocupando o mesmo espaco (as vezes mais) no fim. Removido.
 
-# --- TIME MACHINE SNAPSHOTS LOCAIS ---
-log "Removendo snapshots locais do Time Machine..."
-SNAPSHOTS=$(tmutil listlocalsnapshots / 2>/dev/null | grep "com.apple" || true)
-if [ -n "$SNAPSHOTS" ]; then
-    echo "$SNAPSHOTS" | while read -r snap; do
-        SNAP_DATE=$(echo "$snap" | sed 's/com.apple.TimeMachine.//')
-        sudo tmutil deletelocalsnapshots "$SNAP_DATE" 2>/dev/null || true
-    done
-    log "Snapshots removidos!"
-else
-    log "Nenhum snapshot local encontrado."
-fi
-
 # --- RESTOS DE INSTALACAO DO macOS ---
 # Um upgrade interrompido deixa o payload do instalador no volume de dados e
 # ninguem nunca limpa - conta como "System Data" e fica la por meses.
@@ -371,22 +381,6 @@ done
 # --- MAIL DOWNLOADS ---
 log "Limpando downloads do Mail..."
 rm -rf ~/Library/Containers/com.apple.mail/Data/Library/Mail\ Downloads/* 2>/dev/null || true
-
-# --- LIXEIRA ---
-# Ponto critico: sem Acesso Total ao Disco o macOS (TCC) nega o acesso a
-# ~/.Trash e o 'rm ... 2>/dev/null || true' engolia o erro - a Lixeira nunca
-# era esvaziada e o espaco nunca voltava. Agora isso e verificado e reportado.
-if ls ~/.Trash >/dev/null 2>&1; then
-    TRASH_SIZE=$(du -sh ~/.Trash 2>/dev/null | cut -f1)
-    log "Esvaziando Lixeira ($TRASH_SIZE)..."
-    rm -rf ~/.Trash/* ~/.Trash/.[!.]* 2>/dev/null || true
-    sudo rm -rf /Volumes/*/.Trashes/* 2>/dev/null || true
-else
-    error "Nao foi possivel acessar ~/.Trash - Acesso Total ao Disco ausente."
-    warn "A Lixeira NAO foi esvaziada. O espaco dela continua ocupado."
-    warn "Esvazie manualmente pelo Finder, ou conceda Acesso Total ao Disco em:"
-    warn "  Ajustes > Privacidade e Seguranca > Acesso Total ao Disco"
-fi
 
 # --- iOS BACKUPS ANTIGOS ---
 log "Verificando backups antigos do iOS..."
@@ -497,6 +491,41 @@ done
 # Apagar swapfile com o sistema rodando remove memoria em uso ativo: o kernel
 # recria na hora e pode travar processos. O macOS ja gerencia isso sozinho.
 # Se precisar mesmo, o caminho e reiniciar - nao apagar a quente. Removido.
+
+# --- LIXEIRA (por ultimo) ---
+# Tem que vir DEPOIS dos residuos: eles vao para a Lixeira, e o espaco so volta
+# quando ela e esvaziada. Lixeira de disco externo nao e tocada.
+if ls ~/.Trash >/dev/null 2>&1; then
+    TRASH_SIZE=$(du -sh ~/.Trash 2>/dev/null | cut -f1)
+    warn "Lixeira: $TRASH_SIZE (inclui os residuos movidos agora). Esse espaco so volta ao esvaziar."
+    warn "Confira o conteudo no Finder antes de responder."
+    read -r -p "Esvaziar DEFINITIVAMENTE? (s/N): " C </dev/tty
+    if [[ "$C" =~ ^[sS]$ ]]; then
+        # sudo: residuos vindos de /Library pertencem ao root
+        sudo find "${HOME:?}/.Trash" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+        log "Lixeira apos esvaziar: $(du -sh ~/.Trash 2>/dev/null | cut -f1)"
+    else
+        warn "Lixeira mantida."
+    fi
+else
+    error "Sem acesso a ~/.Trash: a Lixeira NAO foi esvaziada. Esvazie pelo Finder."
+fi
+
+# --- SNAPSHOTS LOCAIS DO TIME MACHINE (por ultimo) ---
+# Snapshot segura os blocos do que foi apagado. O tmutil espera so a data
+# (AAAA-MM-DD-HHMMSS), sem o sufixo ".local".
+snap_dates() { tmutil listlocalsnapshots / 2>/dev/null | grep 'com.apple.TimeMachine' | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}'; }
+SNAPS=$(snap_dates || true)
+if [ -n "$SNAPS" ]; then
+    warn "Snapshots locais do Time Machine: $(echo "$SNAPS" | wc -l | tr -d ' ')"
+    read -r -p "Remover? Voce perde esses pontos de restauracao locais (s/N): " C </dev/tty
+    if [[ "$C" =~ ^[sS]$ ]]; then
+        while IFS= read -r d; do sudo tmutil deletelocalsnapshots "$d" >/dev/null 2>&1; done <<< "$SNAPS"
+        log "Snapshots restantes: $(snap_dates | wc -l | tr -d ' ')"
+    fi
+else
+    log "Nenhum snapshot local encontrado."
+fi
 
 # --- PURGE MEMORIA ---
 log "Purgando memoria inativa..."
